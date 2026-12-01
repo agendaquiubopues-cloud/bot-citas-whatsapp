@@ -11,10 +11,92 @@ import {
 } from "./database.js";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const sesiones = new Map();
 
 const soloDigitos = (tel) => String(tel || "").replace(/\D/g, "");
+const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function obtenerListaModelos() {
+  const candidatos = [
+    process.env.GEMINI_MODEL,
+    ...(process.env.GEMINI_FALLBACK_MODEL || "").split(","),
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash"
+  ]
+    .map((m) => String(m || "").trim())
+    .filter(Boolean);
+
+  return [...new Set(candidatos)];
+}
+
+function esErrorTemporal(error) {
+  const status = Number(error?.status || error?.code || 0);
+  const texto = String(error?.message || error || "").toLowerCase();
+  return (
+    status === 503 ||
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    texto.includes("503") ||
+    texto.includes("unavailable") ||
+    texto.includes("high demand") ||
+    texto.includes("overloaded") ||
+    texto.includes("429") ||
+    texto.includes("resource_exhausted")
+  );
+}
+
+function esModeloNoDisponible(error) {
+  const status = Number(error?.status || error?.code || 0);
+  const texto = String(error?.message || error || "").toLowerCase();
+  return status === 404 || texto.includes("404") || texto.includes("not found");
+}
+
+async function llamarGeminiConRespaldo({ contents, config }) {
+  const modelos = obtenerListaModelos();
+  const maxReintentosPorModelo = 2;
+  let ultimoError;
+
+  for (const modelo of modelos) {
+    for (let intento = 1; intento <= maxReintentosPorModelo; intento++) {
+      try {
+        const respuesta = await ai.models.generateContent({
+          model: modelo,
+          contents,
+          config
+        });
+        if (intento > 1 || modelo !== modelos[0]) {
+          console.log(`Respuesta lograda con modelo ${modelo} (intento ${intento})`);
+        }
+        return respuesta;
+      } catch (error) {
+        ultimoError = error;
+
+        if (esModeloNoDisponible(error)) {
+          console.warn(`Modelo ${modelo} no disponible (404). Probando siguiente respaldo...`);
+          break;
+        }
+
+        if (esErrorTemporal(error)) {
+          console.warn(
+            `Modelo ${modelo} saturado (intento ${intento}/${maxReintentosPorModelo}).`
+          );
+          if (intento < maxReintentosPorModelo) {
+            await esperar(1500 * intento);
+            continue;
+          }
+          break;
+        }
+
+        throw error;
+      }
+    }
+  }
+
+  throw ultimoError;
+}
 
 const herramientasCliente = [
   {
@@ -153,8 +235,7 @@ export async function procesarMensaje(telefono, textoUsuario) {
   const systemInstruction = construirInstrucciones(esAdmin);
 
   try {
-    let respuesta = await ai.models.generateContent({
-      model: MODEL,
+    let respuesta = await llamarGeminiConRespaldo({
       contents: historial,
       config: { systemInstruction, tools, temperature: 0.2 }
     });
@@ -208,8 +289,7 @@ export async function procesarMensaje(telefono, textoUsuario) {
 
       historial.push({ role: "user", parts: respuestasTools });
 
-      respuesta = await ai.models.generateContent({
-        model: MODEL,
+      respuesta = await llamarGeminiConRespaldo({
         contents: historial,
         config: { systemInstruction, tools, temperature: 0.2 }
       });
@@ -233,6 +313,10 @@ export async function procesarMensaje(telefono, textoUsuario) {
     return textoFinal;
   } catch (error) {
     historial.length = largoPrevio;
+    console.error("Error definitivo en Gemini:", error?.message || error);
+    if (esErrorTemporal(error)) {
+      return "En este momento tengo mucha demanda en el servidor. Escríbeme de nuevo en 1 minuto y te atiendo al instante.";
+    }
     throw error;
   }
 }
