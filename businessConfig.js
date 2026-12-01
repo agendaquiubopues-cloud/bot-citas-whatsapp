@@ -14,6 +14,6 @@ export const BUSINESS_CONFIG = {
   },
   servicios: [
     { nombre: "Servicio Estándar", duracionMin: 40, precio: "$12.000" },
-    { nombre: "corte de cabello y barba", duracionMin 60, precio: "18.000 }
+    { nombre: "corte de cabello y barba", duracionMin 60, precio: "18.000" }
   ]
 };
